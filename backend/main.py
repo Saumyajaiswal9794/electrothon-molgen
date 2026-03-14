@@ -69,6 +69,7 @@ LEARNED_MODEL_NAME = os.getenv(
 LEARNED_MODEL_REVISION = os.getenv("LEARNED_MODEL_REVISION", "hf-checkpoint")
 LEARNED_BATCH_SIZE = max(1, int(os.getenv("LEARNED_MODEL_BATCH_SIZE", "16")))
 LEARNED_MAX_NEW_TOKENS = max(24, int(os.getenv("LEARNED_MODEL_MAX_NEW_TOKENS", "96")))
+LEARNED_PRELOAD = os.getenv("LEARNED_PRELOAD", "true").strip().lower() not in {"0", "false", "no"}
 MONGO_URI = _first_valid_env("MONGODB_ATLAS_URI", "MONGODB_URI", "MONGO_URI") or "mongodb://127.0.0.1:27017"
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "molgen")
 MONGO_COLLECTION_NAME = os.getenv("MONGO_COLLECTION_NAME", "generated_molecules")
@@ -222,17 +223,21 @@ async def log_requests(request: Request, call_next):
 
 @app.on_event("startup")
 def warm_generation_backend():
-    if DEFAULT_GENERATOR_BACKEND != "learned":
+    if DEFAULT_GENERATOR_BACKEND == "fragment":
+        logger.info("GENERATOR_BACKEND=fragment; skipping learned model preload.")
+    elif DEFAULT_GENERATOR_BACKEND != "learned":
         logger.warning(
-            "GENERATOR_BACKEND=%s is not supported in learned-only mode; using learned.",
+            "GENERATOR_BACKEND=%s is unsupported; using fragment backend.",
             DEFAULT_GENERATOR_BACKEND,
         )
-
-    try:
-        _load_learned_model()
-        logger.info("Learned model preloaded: %s", LEARNED_MODEL_NAME)
-    except Exception as exc:  # pragma: no cover
-        logger.warning("Learned model preload failed. Error: %s", exc)
+    elif LEARNED_PRELOAD:
+        try:
+            _load_learned_model()
+            logger.info("Learned model preloaded: %s", LEARNED_MODEL_NAME)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Learned model preload failed. Error: %s", exc)
+    else:
+        logger.info("LEARNED_PRELOAD disabled; learned model will load on first request.")
 
     if MONGO_ENABLED:
         if _get_mongo_collection() is not None:
@@ -793,23 +798,30 @@ def _merge_runs(primary: GenerationRun, secondary: GenerationRun, request: Gener
 
 def call_generation_model(request: GenerateRequest) -> GenerationRun:
     backend = DEFAULT_GENERATOR_BACKEND
+    if backend == "fragment":
+        return _fragment_generation_run(request)
+
     if backend != "learned":
-        logger.warning("GENERATOR_BACKEND=%s is unsupported; forcing learned backend.", backend)
+        logger.warning("GENERATOR_BACKEND=%s is unsupported; using fragment backend.", backend)
+        return _fragment_generation_run(request)
 
     try:
         return _learned_generation_run(request)
     except Exception as exc:
         logger.exception("Learned model generation failed: %s", exc)
-        raise RuntimeError("Learned model generation failed. Check model/dependency setup.") from exc
+        logger.warning("Falling back to fragment backend after learned generation failure.")
+        return _fragment_generation_run(request)
 
 
 @app.get("/")
 def read_root():
+    active_backend = DEFAULT_GENERATOR_BACKEND if DEFAULT_GENERATOR_BACKEND in {"learned", "fragment"} else "fragment"
+    active_model = LEARNED_MODEL_NAME if active_backend == "learned" else "BRICS fragment recombination"
     return {
         "status": "ok",
         "message": "MolGen backend is running",
-        "generator_backend": "learned",
-        "generator_model": LEARNED_MODEL_NAME,
+        "generator_backend": active_backend,
+        "generator_model": active_model,
     }
 
 

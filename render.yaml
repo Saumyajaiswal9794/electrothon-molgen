@@ -3,9 +3,13 @@ services:
     name: molgen-backend
     runtime: python
     rootDir: backend
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements-render.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     envVars:
+      - key: GENERATOR_BACKEND
+        value: fragment
+      - key: LEARNED_PRELOAD
+        value: "false"
       - key: MONGO_ENABLED
         value: "true"
       - key: MONGO_DB_NAME
